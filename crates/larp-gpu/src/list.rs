@@ -179,9 +179,23 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     crate::copystat::recorded(started);
 }
 
+/// Runs all parts of each closed title list, then releases completed submission tables.
+pub(crate) fn submit_sync(lists: &[This], execute: impl FnOnce(&[&crate::host::HostList])) {
+    let runs: Vec<_> = lists.iter().flat_map(|&l| host_lists_of(l)).collect();
+    execute(&runs);
+    tables_done(lists);
+}
+
 /// The submission of `lists` has run: each gives its descriptor tables'
 /// slots back ([`crate::draw::State::tables_done`]). A list cut at waits
 /// keeps them: its state goes with its last part.
+///
+/// Internal plane and sharpen slots stay with the host list. The same
+/// closed recording can be submitted again without a reset, and the GPU
+/// handles in it still name those slots. They are given back when the list
+/// is reset or destroyed, or, for a list taken from the title
+/// ([`Detached`]), when the flight's fence retires and [`recycle`] releases
+/// the host list.
 pub(crate) fn tables_done(lists: &[This]) {
     for &this in lists {
         if this.is_null() {
@@ -189,9 +203,6 @@ pub(crate) fn tables_done(lists: &[This]) {
         }
         // SAFETY: the title passes our lists.
         let list = unsafe { &*this.cast::<List>() };
-        for host in list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()) {
-            host.release_pass_dynamic();
-        }
         if !waits_in(list) {
             list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
         }
@@ -2971,7 +2982,7 @@ mod pix_table_tests {
     use crate::host::pix_test_support::{MockListPixOp, mock_host_list};
     use crate::pix::{DecodedMarker, EventKind, MAX_LIST_EVENT_DEPTH, MarkerColor};
 
-    fn test_list(host: crate::host::HostList) -> Box<List> {
+    pub(super) fn test_list(host: crate::host::HostList) -> Box<List> {
         Box::new(List {
             object: Object::new(&NEWER_LIST_FUNCTIONS),
             kind: 0,
@@ -3222,5 +3233,172 @@ mod pix_table_tests {
             .count();
         assert_eq!(begins, MAX_LIST_EVENT_DEPTH + 1);
         assert_eq!(begins, ends);
+    }
+}
+
+#[cfg(test)]
+mod pass_slot_tests {
+    use super::pix_table_tests::test_list;
+    use super::*;
+    use crate::host::pix_test_support::mock_host_list;
+    use windows::core::Interface;
+
+    #[test]
+    fn internal_pass_slots_survive_a_second_sync_submit_for_plane_and_sharpen() {
+        // One permanent slot, four plane SRVs, two sharpen views and six competing writes.
+        let heap = crate::descriptor::test_pass_heap(13, false);
+        let addr = heap.as_raw() as usize;
+        let (host, log) = mock_host_list();
+        let mut list = test_list(host);
+        let this: This = std::ptr::from_mut(&mut *list).cast();
+        let host = list.host.as_ref().unwrap();
+        let (_, plane, step) = host.alloc_pass_views(addr, 4).unwrap();
+        let (_, sharpen, _) = {
+            let mut state = list.state.lock().unwrap();
+            state.set_heaps(&[addr as This]);
+            state.alloc_dynamic_views(host, 2).unwrap()
+        };
+        let handles: Vec<_> = [(plane.ptr, 4), (sharpen.ptr, 2)]
+            .into_iter()
+            .flat_map(|(base, n)| (0..n).map(move |i| base + i * u64::from(step)))
+            .collect();
+        let mut contents: std::collections::BTreeMap<_, _> =
+            handles.iter().copied().zip(1..=6).collect();
+        // Advance the ring's cursor to the beginning before running the recording.
+        let (tail, ..) = crate::descriptor::take_dynamic(addr, 6).unwrap();
+        crate::descriptor::release_dynamic(addr, tail, 6);
+        assert_eq!(close(this), S_OK);
+        let submit = |contents: &std::collections::BTreeMap<u64, u32>| {
+            // The synchronous queue executes the same closed list and does its usual
+            // completion bookkeeping. This CPU executor reads the recorded GPU handles.
+            submit_sync(&[this], |runs| {
+                assert_eq!(runs.len(), 1);
+                assert!(std::ptr::eq(runs[0], host));
+                let values: Vec<_> = handles.iter().map(|h| contents[h]).collect();
+                assert_eq!(values, [1, 2, 3, 4, 5, 6]);
+            });
+        };
+        submit(&contents);
+        for _ in 0..6 {
+            let (_, _, gpu, _) = crate::descriptor::take_dynamic(addr, 1).unwrap();
+            contents.insert(gpu.ptr, 99);
+        }
+        submit(&contents);
+        assert!(crate::descriptor::take_dynamic(addr, 1).is_none());
+        // When the closed recording is destroyed exactly its six slots are reusable.
+        drop(list);
+        let (_, _, reused, _) = crate::descriptor::take_dynamic(addr, 6).unwrap();
+        assert_eq!(reused.ptr, plane.ptr);
+        log.assert_no_failures();
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 host; run in a separate process"]
+    fn repeated_sync_submit_reads_the_same_native_descriptors() {
+        use crate::host::{host, transition};
+        use crate::hostmem::Pool;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+
+        let device = host().expect("D3D12 host");
+        let heap = crate::descriptor::test_pass_heap(7, true);
+        let addr = heap.as_raw() as usize;
+        let native = crate::descriptor::heap(addr as This).host().unwrap();
+        let mut list = test_list(device.new_list().unwrap());
+        let this: This = std::ptr::from_mut(&mut *list).cast();
+        let host_list = list.host.as_ref().unwrap();
+        let plane = host_list.alloc_pass_views(addr, 1).unwrap();
+        let sharpen = {
+            let mut state = list.state.lock().unwrap();
+            state.set_heaps(&[addr as This]);
+            state.alloc_dynamic_views(host_list, 2).unwrap()
+        };
+        let buffer = device.uav_buffer(Pool::Bind, 16).unwrap();
+        let (upload, mapped) = device.upload_buffer(Pool::Bind, 16).unwrap();
+        let readback = device.read_back_buffer(Pool::Bind, 16).unwrap();
+        let write_view = |at, index| {
+            let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: index,
+                        NumElements: 1,
+                        ..Default::default()
+                    },
+                },
+            };
+            // SAFETY: index names one of the four words, at is in a live CBV/SRV/UAV heap.
+            unsafe {
+                device.device.CreateUnorderedAccessView(
+                    &buffer,
+                    None::<&ID3D12Resource>,
+                    Some(&view),
+                    at,
+                )
+            };
+        };
+        // ClearUAV takes a CPU-only copy as well as the GPU handle recorded by the pass.
+        // SAFETY: both heaps and the three buffers outlive both synchronous submissions.
+        unsafe {
+            let cpu: ID3D12DescriptorHeap = device
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2,
+                    ..Default::default()
+                })
+                .unwrap();
+            let commands = &host_list.list;
+            commands.CopyBufferRegion(&buffer, 0, &upload, 0, 16);
+            commands.ResourceBarrier(&[transition(
+                &buffer,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            commands.SetDescriptorHeaps(&[Some(native.heap.clone())]);
+            for (i, (visible, gpu, step)) in [plane, sharpen].into_iter().enumerate() {
+                let mut copy = cpu.GetCPUDescriptorHandleForHeapStart();
+                copy.ptr += i * step as usize;
+                write_view(visible, i as u64);
+                write_view(copy, i as u64);
+                commands.ClearUnorderedAccessViewUint(gpu, copy, &buffer, &[11 + i as u32; 4], &[]);
+            }
+            commands.ResourceBarrier(&[transition(
+                &buffer,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            commands.CopyBufferRegion(&readback, 0, &buffer, 0, 16);
+            assert_eq!(close(this), S_OK);
+            let (tail, ..) = crate::descriptor::take_dynamic(addr, 3).unwrap();
+            crate::descriptor::release_dynamic(addr, tail, 3);
+            for serial in 1..=2 {
+                mapped.cast::<[u32; 4]>().write([0, 0, 0, serial]);
+                submit_sync(&[this], |runs| device.execute(runs));
+                device.device.GetDeviceRemovedReason().unwrap();
+                let mut data = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut data)).unwrap();
+                let words = data.cast::<[u32; 4]>().read();
+                readback.Unmap(0, Some(&D3D12_RANGE::default()));
+                assert_eq!(words, [11, 12, 0, serial]);
+                if serial == 1 {
+                    for _ in 0..3 {
+                        let (_, cpu, _, _) = crate::descriptor::take_dynamic(addr, 1).unwrap();
+                        write_view(cpu, 2);
+                    }
+                }
+            }
+        }
+        // Detaching hands ownership to the flight. Dropping the title list must not
+        // release those slots until the completed flight is recycled.
+        let (flight, order) = detach(&[this]);
+        assert_eq!(order, [0]);
+        drop(list);
+        assert!(crate::descriptor::take_dynamic(addr, 1).is_none());
+        recycle(flight, &order);
+        let (_, _, reused, _) = crate::descriptor::take_dynamic(addr, 3).unwrap();
+        assert_eq!(reused.ptr, plane.1.ptr);
+        assert_eq!(device.log_messages(), None);
     }
 }

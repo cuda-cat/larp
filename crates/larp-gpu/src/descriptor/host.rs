@@ -4276,6 +4276,11 @@ fn give_back<T>(
 }
 
 #[cfg(test)]
+pub(crate) fn test_dynamic_heap(dynamic: u32, native: bool) -> HostHeap {
+    tests::test_heap(4, dynamic, native)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -5334,21 +5339,54 @@ mod tests {
     static MOCK_HEAP_VTBL: SyncHeapVtbl = SyncHeapVtbl(build_mock_heap_vtbl());
 
     fn mock_host_heap(count: u32) -> HostHeap {
+        test_heap(count, 4, true)
+    }
+
+    pub(super) fn test_heap(count: u32, dynamic: u32, mirror: bool) -> HostHeap {
         use windows::core::Interface;
-        let raw = Box::into_raw(Box::new(MockDescriptorHeap {
-            vtbl: &raw const MOCK_HEAP_VTBL.0,
-            refs: std::sync::atomic::AtomicU32::new(1),
-        }));
-        let heap = unsafe { ID3D12DescriptorHeap::from_raw(raw.cast()) };
-        let dynamic = 4u32;
         let dynamic_base = count + 1;
         let slots_end = dynamic_base + dynamic;
+        let (heap, cpu, gpu, step) = if let Some(device) = mirror.then(host).flatten() {
+            // Mirror tests write native descriptors whenever the runtime has a device.
+            // SAFETY: handles and stride all come from this same live view heap.
+            unsafe {
+                let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+                let heap: ID3D12DescriptorHeap = device
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: kind,
+                        NumDescriptors: slots_end,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .unwrap();
+                let cpu = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+                let gpu = heap.GetGPUDescriptorHandleForHeapStart().ptr;
+                (
+                    heap,
+                    cpu,
+                    gpu,
+                    device.device.GetDescriptorHandleIncrementSize(kind),
+                )
+            }
+        } else {
+            let raw = Box::into_raw(Box::new(MockDescriptorHeap {
+                vtbl: &raw const MOCK_HEAP_VTBL.0,
+                refs: std::sync::atomic::AtomicU32::new(1),
+            }));
+            (
+                unsafe { ID3D12DescriptorHeap::from_raw(raw.cast()) },
+                0x1000,
+                0x2000,
+                32,
+            )
+        };
         let stripes = Stripes::new(count as usize, 0);
         HostHeap {
             heap,
-            cpu: 0x1000,
-            gpu: 0x2000,
-            step: 32,
+            cpu,
+            gpu,
+            step,
             count,
             dynamic,
             dynamic_base,
@@ -5363,7 +5401,7 @@ mod tests {
                 .map(|_| std::sync::atomic::AtomicU8::new(NULL_KIND_DEFAULT_SRV))
                 .collect(),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
-            next: Mutex::new((0, vec![true, false, false, false])),
+            next: Mutex::new((0, (0..dynamic).map(|i| i == 0).collect())),
             free: std::sync::atomic::AtomicU32::new(dynamic - 1),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides: None,

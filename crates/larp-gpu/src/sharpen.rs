@@ -415,7 +415,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     let Some(copy) = pass.copy(&host.device, &desc, hdr) else { return };
     let (width, height) = (desc.Width as u32, desc.Height);
     let constants = config(strength, width, height, hdr);
-    let dynamic = state.alloc_dynamic_views(2);
+    let dynamic = state.alloc_dynamic_views(list, 2);
     let (cpu_0, cpu_1, table_gpu, fallback) = match dynamic {
         Some((cpu_start, gpu_start, step)) => (
             cpu_start,

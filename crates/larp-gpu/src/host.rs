@@ -3366,10 +3366,13 @@ pub(crate) struct HostList {
     /// Title view heap pointer currently bound on this list via
     /// `SetDescriptorHeaps` (0 when none or replaced by a pass/foreign heap).
     bound_view_heap: std::sync::atomic::AtomicUsize,
-    /// Dynamic `SINGLES` slots allocated on the bound title view heap for
-    /// internal passes recorded directly onto `HostList` (such as
-    /// [`HostList::twin_out`]), given back on clear/drop/tables_done.
-    pass_dynamic: Mutex<Vec<(usize, u32, u32)>>,
+    /// Dynamic `SINGLES` slots for internal passes on this list (the
+    /// depth-plane pass and NIS sharpen). They stay allocated for the whole
+    /// recording: a closed list can be submitted again without a reset, and
+    /// its GPU handles still name these slots. Given back in
+    /// [`HostList::clear`] and [`Drop`], including when a
+    /// [`crate::list::Detached`] list is released after its fence retires.
+    pass_dynamic: Mutex<Vec<crate::descriptor::PassSlots>>,
     /// How often the last use of a texture the list names changed
     /// ([`HostList::uses_key`]), and how often to one that writes it
     /// ([`HostList::texture_writes`]).
@@ -3759,12 +3762,6 @@ pub(crate) enum PassState {
     All,
 }
 
-impl Drop for HostList {
-    fn drop(&mut self) {
-        self.release_pass_dynamic();
-    }
-}
-
 /// Records into `list` the pass that draws `plane`, the twin of the depth
 /// plane of `depth`, into that plane: `depth` in the depth-write state,
 /// `plane` readable by pixel shaders. When `host_list` has a title view heap
@@ -3800,16 +3797,8 @@ fn record_plane_pass(
         return PASS_STATE_NONE;
     }
     let bound_heap = host_list.bound_view_heap.load(Ordering::Relaxed);
-    let dynamic = (bound_heap != 0)
-        .then(|| crate::descriptor::take_dynamic(bound_heap, total))
-        .flatten();
-    if let Some((first, _, _, _)) = dynamic {
-        host_list
-            .pass_dynamic
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((bound_heap, first, total));
-    } else {
+    let dynamic = host_list.alloc_pass_views(bound_heap, total);
+    if dynamic.is_none() {
         host_list.bound_view_heap.store(0, Ordering::Relaxed);
     }
     // Bind invariant descriptor heap (only on fallback), root signature, PSO
@@ -3830,7 +3819,7 @@ fn record_plane_pass(
     for slice in 0..slices {
         for mip in 0..mips {
             let (cpu, gpu) = match dynamic {
-                Some((_, cpu_start, gpu_start, step)) => {
+                Some((cpu_start, gpu_start, step)) => {
                     let idx = slice * mips + mip;
                     (
                         D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -12034,9 +12023,18 @@ impl HostList {
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(PASS_STATE_NONE, Ordering::Relaxed);
         self.bound_view_heap.store(0, Ordering::Relaxed);
-        self.release_pass_dynamic();
-        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.pass_dynamic
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.pipelines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.card_reads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -12338,11 +12336,23 @@ impl HostList {
         self.bound_view_heap.store(heap, Ordering::Relaxed);
     }
 
-    pub(crate) fn release_pass_dynamic(&self) {
-        let slots = std::mem::take(&mut *self.pass_dynamic.lock().unwrap_or_else(|e| e.into_inner()));
-        for (heap, first, n) in slots {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+    /// Allocates view descriptors owned by this recording, including across resubmission.
+    pub(crate) fn alloc_pass_views(
+        &self,
+        heap: usize,
+        n: u32,
+    ) -> Option<(
+        D3D12_CPU_DESCRIPTOR_HANDLE,
+        D3D12_GPU_DESCRIPTOR_HANDLE,
+        u32,
+    )> {
+        let (first, cpu, gpu, step) = crate::descriptor::take_dynamic(heap, n)?;
+        let slots = crate::descriptor::PassSlots::hold(heap, first, n);
+        self.pass_dynamic
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(slots);
+        Some((cpu, gpu, step))
     }
 
     /// Before a draw or dispatch sets anything on the list: what state the

@@ -136,6 +136,46 @@ const VIEWS_KIND: u32 = 0;
 const SAMPLERS: u32 = 1;
 const SHADER_VISIBLE: u32 = 1;
 
+/// One allocation named by an internal pass. Keep the title heap alive too:
+/// returning slots by a recycled heap address could free another recording's slots.
+pub(crate) struct PassSlots {
+    heap: usize,
+    first: u32,
+    count: u32,
+}
+
+impl PassSlots {
+    pub(crate) fn hold(heap: usize, first: u32, count: u32) -> Self {
+        // The recording thread has a live title heap for this descriptor allocation.
+        object::add_ref(heap as This);
+        Self { heap, first, count }
+    }
+}
+
+impl Drop for PassSlots {
+    fn drop(&mut self) {
+        let this = self.heap as This;
+        // The reference held above keeps the initialized host heap alive.
+        if let Some(Some(host)) = heap(this).host.get() {
+            host.release(self.first, self.count);
+        }
+        release(this);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_pass_heap(dynamic: u32, native: bool) -> windows::core::IUnknown {
+    use windows::core::Interface;
+    let mut heap = test_view_heap();
+    heap.host = std::sync::OnceLock::from(Some(host::test_dynamic_heap(dynamic, native)));
+    let raw = Box::into_raw(heap);
+    // Only take_dynamic and release_dynamic look this heap up, by identity.
+    shader_heaps_change(|heaps| heaps.push((0, 0, raw as usize)));
+    object::add_ref(raw.cast());
+    // SAFETY: the title heap implements IUnknown and transfers its initial reference.
+    unsafe { windows::core::IUnknown::from_raw(raw.cast()) }
+}
+
 #[cfg(test)]
 pub(crate) fn test_view_heap() -> Box<Heap> {
     Box::new(Heap { object: Object::new(&FUNCTIONS),

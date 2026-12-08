@@ -1702,8 +1702,9 @@ struct Picks {
     slots: crate::host::FastMap<u32, Picked>,
     /// (entry, slot) of the slots whose record names a table entry.
     by_entry: std::collections::BTreeSet<(u32, u32)>,
-    /// The slots of each watched range, bucketed by span size and starting block.
-    by_watch: WatchIndex,
+    /// The slots of each watched range. A small set uses the old linear scan, and
+    /// at [`WATCH_INDEX_AT`] distinct watches it becomes [`WatchIndex`].
+    by_watch: WatchLookup,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -1903,7 +1904,18 @@ impl WatchIndex {
         }
     }
 
-    fn remove(&mut self, watch: (u64, u64), slot: u32) {
+    fn insert_set(&mut self, watch: (u64, u64), slots: std::collections::BTreeSet<u32>) {
+        match Self::level_and_bucket(watch) {
+            Some((level, bucket)) => {
+                self.levels[level].insert((bucket, watch), slots);
+            }
+            None => {
+                self.overflow.insert(watch, slots);
+            }
+        }
+    }
+
+    fn remove(&mut self, watch: (u64, u64), slot: u32) -> bool {
         match Self::level_and_bucket(watch) {
             Some((level, bucket)) => {
                 let key = (bucket, watch);
@@ -1911,6 +1923,7 @@ impl WatchIndex {
                     at.remove(&slot);
                     if at.is_empty() {
                         self.levels[level].remove(&key);
+                        return true;
                     }
                 }
             }
@@ -1919,10 +1932,12 @@ impl WatchIndex {
                     at.remove(&slot);
                     if at.is_empty() {
                         self.overflow.remove(&watch);
+                        return true;
                     }
                 }
             }
         }
+        false
     }
 
     fn extend_matching(&self, changes: &[(u64, u64)], slots: &mut Vec<u32>) {
@@ -1964,7 +1979,129 @@ impl WatchIndex {
             }
         }
     }
+
+    fn key_count(&self) -> usize {
+        self.levels
+            .iter()
+            .map(std::collections::BTreeMap::len)
+            .sum::<usize>()
+            + self.overflow.len()
+    }
 }
+
+fn linear_extend_matching(
+    map: &crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    changes: &[(u64, u64)],
+    slots: &mut Vec<u32>,
+) {
+    if changes.is_empty() {
+        return;
+    }
+    for (watch, at) in map {
+        if meets(changes, *watch) {
+            slots.extend(at.iter().copied());
+        }
+    }
+}
+
+/// Distinct watches at this count promote to the bucketed index. Once
+/// promoted, use a lower threshold for demotion to avoid repeated conversions.
+const WATCH_INDEX_AT: usize = 128;
+const WATCH_INDEX_BELOW: usize = 64;
+
+/// [`Picks::by_watch`]. Linear until [`WATCH_INDEX_AT`] distinct ranges,
+/// then indexed until it shrinks to [`WATCH_INDEX_BELOW`].
+enum WatchLookup {
+    Linear(crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>),
+    Indexed(Box<WatchIndex>),
+}
+
+impl Default for WatchLookup {
+    fn default() -> Self {
+        WatchLookup::Linear(Default::default())
+    }
+}
+
+impl WatchLookup {
+    fn insert(&mut self, watch: (u64, u64), slot: u32) {
+        match self {
+            WatchLookup::Linear(map) => {
+                map.entry(watch).or_default().insert(slot);
+                if map.len() < WATCH_INDEX_AT {
+                    return;
+                }
+            }
+            WatchLookup::Indexed(index) => {
+                index.insert(watch, slot);
+                return;
+            }
+        }
+        self.promote();
+    }
+
+    fn promote(&mut self) {
+        let WatchLookup::Linear(map) =
+            std::mem::replace(self, WatchLookup::Linear(Default::default()))
+        else {
+            return;
+        };
+        let mut index = WatchIndex::default();
+        for (watch, slots) in map {
+            index.insert_set(watch, slots);
+        }
+        *self = WatchLookup::Indexed(Box::new(index));
+    }
+
+    fn remove(&mut self, watch: (u64, u64), slot: u32) {
+        let demote = match self {
+            WatchLookup::Linear(map) => {
+                if let Some(at) = map.get_mut(&watch) {
+                    at.remove(&slot);
+                    if at.is_empty() {
+                        map.remove(&watch);
+                    }
+                }
+                false
+            }
+            WatchLookup::Indexed(index) => {
+                let removed_key = index.remove(watch, slot);
+                removed_key && index.key_count() <= WATCH_INDEX_BELOW
+            }
+        };
+        if demote {
+            let WatchLookup::Indexed(index) =
+                std::mem::replace(self, WatchLookup::Linear(Default::default()))
+            else {
+                unreachable!()
+            };
+            let mut linear = crate::host::FastMap::default();
+            for map in index.levels {
+                for ((_, watch), slots) in map {
+                    linear.insert(watch, slots);
+                }
+            }
+            for (watch, slots) in index.overflow {
+                linear.insert(watch, slots);
+            }
+            *self = WatchLookup::Linear(linear);
+        }
+    }
+
+    fn extend_matching(&self, changes: &[(u64, u64)], slots: &mut Vec<u32>) {
+        match self {
+            WatchLookup::Linear(map) => {
+                linear_extend_matching(map, changes, slots);
+            }
+            WatchLookup::Indexed(index) => index.extend_matching(changes, slots),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_indexed(&self) -> bool {
+        matches!(self, WatchLookup::Indexed(_))
+    }
+}
+
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Marks the last traced draw as not run on the host.
@@ -3064,18 +3201,20 @@ impl State {
         }
     }
 
-    /// Allocates `n` contiguous dynamic slots in the currently set title view
-    /// heap (`self.heaps[0]`) and holds them until the list runs or resets.
+    /// Allocates `n` contiguous dynamic slots in the title view heap
+    /// (`self.heaps[0]`) for an internal pass and holds them on `list` until
+    /// that list is reset or destroyed. A closed recording can be submitted
+    /// again, and its GPU handles still name these slots. A detached list
+    /// carries them until fence retirement releases the host list.
     pub(crate) fn alloc_dynamic_views(
-        &mut self,
+        &self,
+        list: &HostList,
         n: u32,
     ) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE, u32)> {
-        let heap = self.heaps[0];
-        let (first, cpu, gpu, step) = crate::descriptor::take_dynamic(heap, n)?;
-        self.dynamic.push((heap, first, n));
+        let views = list.alloc_pass_views(self.heaps[0], n)?;
         #[cfg(feature = "diagnostics")]
         crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_SINGLES, u64::from(n));
-        Some((cpu, gpu, step))
+        Some(views)
     }
 
     /// The user-data value of a root argument, as translated shaders read
@@ -8013,6 +8152,66 @@ mod fixed_state_tests {
 mod tests {
     use super::*;
 
+    // The ignored benchmark runs alone in the optimized test process. This
+    // test-only global wrapper counts allocator layouts only while explicitly
+    // enabled around each collection build.
+    mod allocation_counter {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+        use std::sync::atomic::{AtomicIsize, Ordering};
+
+        thread_local! {
+            static ACTIVE: Cell<bool> = const { Cell::new(false) };
+        }
+        pub static LIVE_BYTES: AtomicIsize = AtomicIsize::new(0);
+        pub static LIVE_ALLOCS: AtomicIsize = AtomicIsize::new(0);
+
+        fn active() -> bool {
+            ACTIVE.try_with(Cell::get).unwrap_or(false)
+        }
+
+        pub fn set_active(value: bool) {
+            ACTIVE.with(|active| active.set(value));
+        }
+
+        pub struct Counted;
+
+        unsafe impl GlobalAlloc for Counted {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                let p = unsafe { System.alloc(layout) };
+                if !p.is_null() && active() {
+                    LIVE_BYTES.fetch_add(layout.size() as isize, Ordering::Relaxed);
+                    LIVE_ALLOCS.fetch_add(1, Ordering::Relaxed);
+                }
+                p
+            }
+            unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+                if active() {
+                    LIVE_BYTES.fetch_sub(layout.size() as isize, Ordering::Relaxed);
+                    LIVE_ALLOCS.fetch_sub(1, Ordering::Relaxed);
+                }
+                unsafe { System.dealloc(p, layout) };
+            }
+            unsafe fn realloc(&self, p: *mut u8, old: Layout, size: usize) -> *mut u8 {
+                let p = unsafe { System.realloc(p, old, size) };
+                if !p.is_null() && active() {
+                    LIVE_BYTES.fetch_add(size as isize - old.size() as isize, Ordering::Relaxed);
+                }
+                p
+            }
+        }
+
+        #[global_allocator]
+        static ALLOCATOR: Counted = Counted;
+
+        pub fn snapshot() -> (usize, usize) {
+            (
+                LIVE_ALLOCS.load(Ordering::Relaxed).max(0) as usize,
+                LIVE_BYTES.load(Ordering::Relaxed).max(0) as usize,
+            )
+        }
+    }
+
     /// Valid draws keep the exact products the unchecked code computed:
     /// `rects * 3 * stride` (vertices) and `rects * 6 * stride` (scratch).
     #[test]
@@ -8200,6 +8399,232 @@ mod tests {
                 changes.push((p, p.saturating_add(len)));
             }
             assert_parity(changes);
+        }
+    }
+
+    fn synth_watches(watches: usize, seed: &mut u64) -> Vec<((u64, u64), u32)> {
+        let mut next = || {
+            *seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *seed
+        };
+        let lens = [64u64, 8 << 10, 1 << 20, 16 << 20, 256];
+        let mut out = Vec::with_capacity(watches + watches / 8);
+        for i in 0..watches {
+            let start = 0x10_0000 + (i as u64) * 0x2000 + (next() & 0xFF);
+            let watch = (start, start + lens[i % lens.len()]);
+            out.push((watch, i as u32));
+            if i % 8 == 0 {
+                out.push((watch, 100_000 + i as u32));
+            }
+        }
+        out
+    }
+
+    fn synth_changes(watches: &[((u64, u64), u32)], n: usize, seed: &mut u64) -> Vec<(u64, u64)> {
+        let mut next = || {
+            *seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *seed
+        };
+        (0..n)
+            .map(|c| {
+                let pick = (c * 17 + (next() as usize % watches.len().max(1))) % watches.len();
+                let watch = watches[pick].0;
+                let start = watch.0.saturating_add((next() % 64) as u64);
+                (start, start.saturating_add(32 + (next() % 128) as u64))
+            })
+            .collect()
+    }
+
+    fn lookup(changes: &[(u64, u64)], scan: impl Fn(&[(u64, u64)], &mut Vec<u32>)) -> Vec<u32> {
+        let joined = joined(changes.to_vec());
+        let mut slots = Vec::new();
+        scan(&joined, &mut slots);
+        slots.sort_unstable();
+        slots.dedup();
+        slots
+    }
+
+    fn time_lookup(
+        runs: u32,
+        joined: &[(u64, u64)],
+        scan: impl Fn(&[(u64, u64)], &mut Vec<u32>),
+    ) -> u64 {
+        let mut slots = Vec::new();
+        for _ in 0..32 {
+            slots.clear();
+            scan(joined, &mut slots);
+            slots.sort_unstable();
+            slots.dedup();
+            std::hint::black_box(&slots);
+        }
+        let start = std::time::Instant::now();
+        for _ in 0..runs {
+            slots.clear();
+            scan(joined, &mut slots);
+            slots.sort_unstable();
+            slots.dedup();
+            std::hint::black_box(&slots);
+        }
+        (start.elapsed().as_nanos() / u128::from(runs.max(1))) as u64
+    }
+
+    fn measure_retained<T>(build: impl FnOnce() -> T) -> (T, usize, usize, usize) {
+        let (before_allocs, before_bytes) = allocation_counter::snapshot();
+        allocation_counter::set_active(true);
+        let value = build();
+        allocation_counter::set_active(false);
+        let (after_allocs, after_bytes) = allocation_counter::snapshot();
+        (
+            value,
+            after_allocs.saturating_sub(before_allocs),
+            after_bytes.saturating_sub(before_bytes),
+            std::mem::size_of::<T>(),
+        )
+    }
+
+    #[test]
+    fn watch_lookup_promotes_and_demotes_on_distinct_keys() {
+        let mut lookup = WatchLookup::default();
+        for i in 0..WATCH_INDEX_AT - 1 {
+            lookup.insert((i as u64 * 0x2000, i as u64 * 0x2000 + 64), i as u32);
+        }
+        lookup.insert((0, 64), 100_000); // A second slot at one key is not a new watch.
+        assert!(!lookup.is_indexed());
+        lookup.insert((0xFFFF_FFFF, 0xFFFF_FFFF + 64), 100_001);
+        assert!(lookup.is_indexed());
+
+        for i in 1..WATCH_INDEX_AT - WATCH_INDEX_BELOW {
+            lookup.remove((i as u64 * 0x2000, i as u64 * 0x2000 + 64), i as u32);
+        }
+        lookup.remove((0, 64), 100_000);
+        lookup.remove((0xFFFF_FFFF, 0xFFFF_FFFF + 64), 100_001);
+        assert!(
+            !lookup.is_indexed(),
+            "the index demotes at its lower watermark"
+        );
+        let mut found = Vec::new();
+        lookup.extend_matching(&[(0, 1)], &mut found);
+        assert_eq!(found, [0u32]);
+
+        for i in 0..WATCH_INDEX_AT - WATCH_INDEX_BELOW {
+            let start = 0x1000_0000 + i as u64 * 0x2000;
+            lookup.insert((start, start + 64), 200_000 + i as u32);
+        }
+        assert!(lookup.is_indexed(), "promotion transfers the retained sets");
+        found.clear();
+        lookup.extend_matching(&[(0, 1)], &mut found);
+        assert_eq!(found, [0u32]);
+    }
+
+    /// Same seeded watches and change-sets for the old `FastMap` scan and
+    /// `WatchIndex`: 64 / 512 / 4096 watches, 1 / 8 / 64 changed ranges.
+    #[test]
+    #[ignore = "release microbenchmark; run alone with --ignored --nocapture"]
+    fn watch_index_ab_against_linear_scan() {
+        const SEED: u64 = 0xA11C_E5EE_D;
+        println!("WatchIndex A/B seed={SEED:#x} threshold={WATCH_INDEX_AT}");
+        println!(
+            "{:>7} {:>8} {:>10} {:>10} {:>10}",
+            "watches", "changes", "linear_ns", "index_ns", "prod_ns",
+        );
+        for &watches_n in &[64usize, 512, 4096] {
+            let mut seed = SEED.wrapping_add(watches_n as u64);
+            let pairs = synth_watches(watches_n, &mut seed);
+            let (linear, linear_alloc, linear_heap, linear_inline) = measure_retained(|| {
+                let mut map: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>> =
+                    Default::default();
+                for &(watch, slot) in &pairs {
+                    map.entry(watch).or_default().insert(slot);
+                }
+                map
+            });
+            let (index, index_alloc, index_heap, index_inline) = measure_retained(|| {
+                let mut index = Box::new(WatchIndex::default());
+                for &(watch, slot) in &pairs {
+                    index.insert(watch, slot);
+                }
+                index
+            });
+            let mut prod = WatchLookup::default();
+            for &(watch, slot) in &pairs {
+                prod.insert(watch, slot);
+            }
+
+            assert_eq!(index.key_count(), linear.len());
+            if watches_n < WATCH_INDEX_AT {
+                assert!(
+                    !prod.is_indexed(),
+                    "{watches_n} watches must stay on the linear scan"
+                );
+            } else {
+                assert!(prod.is_indexed(), "{watches_n} watches must use WatchIndex");
+            }
+            println!(
+                "retained watches={watches_n} linear_heap={linear_heap} inline={linear_inline} allocs={linear_alloc} index_heap={index_heap} inline={index_inline} allocs={index_alloc}"
+            );
+            for &changes_n in &[1usize, 8, 64] {
+                let mut change_seed = seed.wrapping_add(changes_n as u64);
+                let changes = synth_changes(&pairs, changes_n, &mut change_seed);
+                let expect = lookup(&changes, |joined, slots| {
+                    linear_extend_matching(&linear, joined, slots);
+                });
+                let got = lookup(&changes, |joined, slots| {
+                    index.extend_matching(joined, slots)
+                });
+                let via_prod = lookup(&changes, |joined, slots| {
+                    prod.extend_matching(joined, slots)
+                });
+                assert_eq!(
+                    got, expect,
+                    "WatchIndex mismatch at {watches_n} watches, {changes_n} changes"
+                );
+                assert_eq!(
+                    via_prod, expect,
+                    "production path mismatch at {watches_n}/{changes_n}"
+                );
+                let runs = if watches_n <= 64 {
+                    4000
+                } else if watches_n <= 512 {
+                    800
+                } else {
+                    80
+                };
+                let joined = joined(changes.clone());
+                let scan_linear = |joined: &[(u64, u64)], slots: &mut Vec<u32>| {
+                    linear_extend_matching(&linear, joined, slots);
+                };
+                let scan_index = |joined: &[(u64, u64)], slots: &mut Vec<u32>| {
+                    index.extend_matching(joined, slots)
+                };
+                let scan_prod = |joined: &[(u64, u64)], slots: &mut Vec<u32>| {
+                    prod.extend_matching(joined, slots)
+                };
+                let mut samples: [Vec<u64>; 3] = Default::default();
+                for round in 0..9 {
+                    for step in 0..3 {
+                        let which = (step + round) % 3;
+                        let ns = match which {
+                            0 => time_lookup(runs, &joined, &scan_linear),
+                            1 => time_lookup(runs, &joined, &scan_index),
+                            _ => time_lookup(runs, &joined, &scan_prod),
+                        };
+                        samples[which].push(ns);
+                    }
+                }
+                for sample in &mut samples {
+                    sample.sort_unstable();
+                }
+                let linear_ns = samples[0][4];
+                let index_ns = samples[1][4];
+                let prod_ns = samples[2][4];
+                println!(
+                    "{watches_n:>7} {changes_n:>8} {linear_ns:>10} {index_ns:>10} {prod_ns:>10}"
+                );
+            }
         }
     }
 

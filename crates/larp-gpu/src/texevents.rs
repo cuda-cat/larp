@@ -736,16 +736,27 @@ impl Registry {
     /// The title slot at `handle` is made from `view` of the texture
     /// `found` has, or (none) shows no texture of the registry.
     fn show(&mut self, handle: u64, view: &View, found: &Found) {
-        self.forget_slot(handle);
-        let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else { return };
+        let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else {
+            self.forget_slot(handle);
+            return;
+        };
         let at = address(desc);
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);
-        if self
-            .by_handle
-            .insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words })
-            .is_none()
-        {
+        let shown = Shown {
+            address: at,
+            key: crate::resource::placed_desc_key(resource),
+            view: words,
+        };
+        // Transfer the existing bucket count across replacement. A concurrent free
+        // samples the count before taking REGISTRY and must never see a transient zero.
+        let lingering = self.lingering.remove(&handle).is_some();
+        if let Some(old) = self.by_handle.insert(handle, shown) {
+            self.remove_address_slot(handle, old.address);
+            if lingering {
+                untrack_registry_slot(handle);
+            }
+        } else if !lingering {
             track_registry_slot(handle);
         }
         self.by_address.entry(at).or_default().push((handle, hosted.clone()));
@@ -755,8 +766,13 @@ impl Registry {
         if self.lingering.remove(&handle).is_some() {
             untrack_registry_slot(handle);
         }
-        let Some(Shown { address: at, .. }) = self.by_handle.remove(&handle) else { return };
-        untrack_registry_slot(handle);
+        if let Some(shown) = self.by_handle.remove(&handle) {
+            self.remove_address_slot(handle, shown.address);
+            untrack_registry_slot(handle);
+        }
+    }
+
+    fn remove_address_slot(&mut self, handle: u64, at: u64) {
         if let Some(slots) = self.by_address.get_mut(&at) {
             slots.retain(|(h, _)| *h != handle);
             if slots.is_empty() {
@@ -819,6 +835,8 @@ fn track_registry_slot(handle: u64) {
 #[inline]
 fn untrack_registry_slot(handle: u64) {
     REGISTRY_SLOTS[slot_bucket(handle, REGISTRY_SLOTS_BUCKETS)].fetch_sub(1, std::sync::atomic::Ordering::Release);
+    #[cfg(test)]
+    tests::observe_replacement(handle);
 }
 
 #[inline]
@@ -4997,6 +5015,21 @@ mod tests {
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    // Sample exactly where a racing free could observe an untracked slot.
+    // The test only observes count decrements on its own thread and handle.
+    thread_local! {
+        static REPLACING: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn observe_replacement(handle: u64) {
+        if REPLACING.get() == Some(handle) {
+            assert!(
+                maybe_in_registry(handle),
+                "a free could skip the registry during replacement"
+            );
+        }
+    }
+
     fn test_hosted() -> Arc<Hosted> {
         Arc::new(Hosted {
             desc: D3D12_RESOURCE_DESC::default(),
@@ -5012,6 +5045,41 @@ mod tests {
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
         })
+    }
+
+    #[test]
+    fn copied_slot_replacement_transfers_its_registry_count() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let handle = 0x7100_0000_0000;
+        let count = &REGISTRY_SLOTS[slot_bucket(handle, REGISTRY_SLOTS_BUCKETS)];
+        let before = count.load(Relaxed);
+        let mut registry = Registry::default();
+        let texture = test_hosted();
+        let found = Found {
+            texture: Ok((texture.clone(), [0; 10])),
+            miss: None,
+            clamped: false,
+        };
+        let mut desc = [0; 16];
+        REPLACING.set(Some(handle));
+        for address in [0x1000, 0x2000, 0x3000] {
+            desc[10] = address;
+            registry.show(handle, &View::Placed(false, [0; 14], desc), &found);
+            assert_eq!(count.load(Relaxed), before + 1);
+            assert_eq!(registry.by_address.len(), 1);
+            assert_eq!(registry.by_handle[&handle].address, u64::from(address));
+            if address == 0x2000 {
+                // A released texture transfers its shown entry to lingering.
+                let shown = registry.by_handle.remove(&handle).unwrap();
+                registry.by_address.remove(&shown.address);
+                registry.lingering.insert(handle, (shown, texture.clone()));
+            }
+        }
+        REPLACING.set(None);
+        registry.show(handle, &View::Constant(0, 0), &found);
+        assert!(registry.by_address.is_empty() && registry.by_handle.is_empty());
+        assert!(registry.lingering.is_empty());
+        assert_eq!(count.load(Relaxed), before);
     }
 
     #[test]
